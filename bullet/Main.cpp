@@ -72,6 +72,89 @@ bool gOverlay = false;         // true = desenha os dois juntos
 static void OnViewModeChanged(GLFWwindow* window);
 
 
+// =====================================================================
+// MEDIÇÃO DO TEMPO DE FÍSICA (bloco IDÊNTICO nos dois programas)
+// =====================================================================
+// Para a comparação Jolt x Bullet ser justa, os dois programas:
+//   - usam o mesmo passo fixo (60 Hz) com acumulador e o mesmo limite de 0,1 s por frame;
+//   - cronometram CADA passo de física separadamente (só a chamada da física, sem desenho);
+//   - usam o mesmo relógio (steady_clock) e o mesmo relatório (a cada 1 s + resumo final);
+//   - contam o tempo a partir do início do laço de render (não conta o carregamento);
+//   - não usam interpolação de movimento no desenho (o desenho mostra o último passo).
+// Durante a medição: NÃO aperte ESPAÇO (cria corpos novos) e deixe a janela em foco.
+constexpr float kPhysicsStep = 1.0f / 60.0f;
+constexpr float kMaxFrameTime = 0.1f;
+constexpr float kWarmupSeconds = 1.0f;      // o resumo mostra também os números SEM este tempo inicial
+constexpr float kAutoCloseSeconds = 10.0f;   // > 0: fecha sozinho após esse tempo e mostra o resumo (0 = só ESC)
+
+struct PhysicsTimer
+{
+	using Clock = std::chrono::steady_clock;
+
+	std::vector<double> allSteps;        // todos os passos (ms)
+	std::vector<double> afterWarmup;     // passos depois do aquecimento (ms)
+
+	// acumuladores do relatório de 1 segundo
+	double secSum = 0.0, secWorst = 0.0;
+	int secSteps = 0, secFrames = 0;
+	float lastReport = 0.0f;
+
+	// chame com a duração (ms) de CADA passo de física; 'now' = segundos desde o início do laço
+	void AddStep(double ms, float now)
+	{
+		secSum += ms;
+		secWorst = std::max(secWorst, ms);
+		++secSteps;
+		allSteps.push_back(ms);
+		if (now >= kWarmupSeconds)
+			afterWarmup.push_back(ms);
+	}
+
+	// chame uma vez por frame, depois dos passos de física
+	void EndFrame(float now)
+	{
+		++secFrames;
+		if (now - lastReport >= 1.0f)
+		{
+			std::cout << "Fisica: " << (secSteps ? secSum / secSteps : 0.0) << " ms/passo (media)"
+				<< " | pior passo " << secWorst << " ms"
+				<< " | " << secSteps << " passos em " << secFrames << " frames"
+				<< " | " << secSum / secFrames << " ms/frame" << std::endl;
+
+			secSum = 0.0;
+			secWorst = 0.0;
+			secSteps = 0;
+			secFrames = 0;
+			lastReport = now;
+		}
+	}
+
+	static void PrintLine(const char* title, std::vector<double> v)
+	{
+		if (v.empty())
+			return;
+		std::sort(v.begin(), v.end());
+		double sum = 0.0;
+		for (double x : v)
+			sum += x;
+		auto pct = [&](double p) { return v[(size_t)(p * (double)(v.size() - 1))]; };
+
+		std::cout << "  " << title << ": " << v.size() << " passos | media " << sum / v.size()
+			<< " ms | mediana " << pct(0.5) << " | p95 " << pct(0.95)
+			<< " | p99 " << pct(0.99) << " | pior " << v.back() << " ms" << std::endl;
+	}
+
+	void PrintSummary(const char* engine) const
+	{
+		std::cout << "\n=== RESUMO DA FISICA: " << engine << " (passo fixo de "
+			<< kPhysicsStep * 1000.0f << " ms) ===" << std::endl;
+		PrintLine("Tudo            ", allSteps);
+		if (kWarmupSeconds > 0.0f)
+			PrintLine("Apos aquecimento", afterWarmup);
+	}
+};
+
+
 // Forward declarations
 void framebuffer_size_callback(GLFWwindow* window, int width, int height);
 void mouse_callback(GLFWwindow* window, double xpos, double ypos);
@@ -710,14 +793,18 @@ int main()
 	ourShader.setInt("texture2", 1);
 
 
-	// medição do tempo gasto pela física (média por segundo), para comparar com a Jolt
-	double physicsMsAccum = 0.0;
-	int physicsFrames = 0;
-	float lastReport = 0.0f;
+	// passo fixo de física (60 Hz) com acumulador + medição (ver PhysicsTimer),
+	// exatamente como no teste da Jolt
+	float physicsAccumulator = 0.0f;
+	PhysicsTimer physicsTimer;
 
 	// NOVO: mostra a legenda do modo inicial
 	OnViewModeChanged(window);
 
+
+	// o tempo da medição começa AQUI (o carregamento e a criação das formas não contam)
+	lastFrame = static_cast<float>(glfwGetTime());
+	const float loopStart = lastFrame;
 
 	// ---------------------------------------------------------
 	// Render loop
@@ -764,27 +851,28 @@ int main()
 				<< ", cubo de " << kDropHalf * 2.0f << ")" << std::endl;
 		}
 
-		// Evita um passo enorme depois de uma pausa/travada.
-		const btScalar physicsDeltaTime =
-			static_cast<btScalar>(std::min(deltaTime, 0.1f));
+		const float simTime = currentFrame - loopStart;   // segundos desde o início do laço
 
-		// O Bullet usa um passo interno fixo (1/60 s) e pode fazer até 10 subpassos.
-		auto p0 = std::chrono::high_resolution_clock::now();
-		dynamicsWorld->stepSimulation(physicsDeltaTime, 10, 1.0f / 60.0f);
-		auto p1 = std::chrono::high_resolution_clock::now();
-
-		physicsMsAccum += std::chrono::duration<double, std::milli>(p1 - p0).count();
-		++physicsFrames;
-		if (currentFrame - lastReport >= 1.0f)
+		// Passo fixo com acumulador, igual ao teste da Jolt.
+		// stepSimulation(passo, 0, passo): maxSubSteps = 0 faz o Bullet simular UM passo de
+		// exatamente 'kPhysicsStep' por chamada (sem subpassos internos e sem interpolação).
+		physicsAccumulator += std::min(deltaTime, kMaxFrameTime);
+		while (physicsAccumulator >= kPhysicsStep)
 		{
-			std::cout << "Fisica: media " << physicsMsAccum / physicsFrames
-				<< " ms por frame (" << physicsFrames << " frames)" << std::endl;
-			physicsMsAccum = 0.0;
-			physicsFrames = 0;
-			lastReport = currentFrame;
+			const auto p0 = PhysicsTimer::Clock::now();
+			dynamicsWorld->stepSimulation(kPhysicsStep, 0, kPhysicsStep);
+			const auto p1 = PhysicsTimer::Clock::now();
+
+			physicsTimer.AddStep(std::chrono::duration<double, std::milli>(p1 - p0).count(), simTime);
+			physicsAccumulator -= kPhysicsStep;
 		}
+		physicsTimer.EndFrame(simTime);
 
 		processInput(window);
+
+		// fecha sozinho depois de kAutoCloseSeconds (para medições repetíveis)
+		if (kAutoCloseSeconds > 0.0f && simTime >= kAutoCloseSeconds)
+			glfwSetWindowShouldClose(window, true);
 
 		// NOVO: o que desenhar neste frame
 		const bool drawMesh = !gCollisionView || gOverlay;
@@ -945,6 +1033,8 @@ int main()
 		glfwSwapBuffers(window);
 		glfwPollEvents();
 	}
+
+	physicsTimer.PrintSummary("Bullet");
 
 	// ---------------------------------------------------------
 	// Cleanup OpenGL resources

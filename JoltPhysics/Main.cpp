@@ -46,7 +46,7 @@
 // CONFIGURAÇÃO DO TESTE (mude aqui e recompile)
 // =====================================================================
 // Threads EXTRAS do Jolt. 0 = só a thread principal.
-constexpr int kJoltWorkerThreads = 2;
+constexpr int kJoltWorkerThreads = 4;
 
 // Move a malha para que o centro da caixa envolvente fique na origem.
 constexpr bool kCenterMeshAtOrigin = true;
@@ -63,7 +63,7 @@ constexpr bool kCenterMeshAtOrigin = true;
 // =====================================================================
 constexpr bool kSecondPart = true;
 constexpr int kSecondPartMode = 2;
-constexpr float kDecompCell = 0.5f;   // tamanho da célula da grade (menor = mais cascos, mais fiel)
+constexpr float kDecompCell = 0.1f;   // tamanho da célula da grade (menor = mais cascos, mais fiel)
 
 
 // =====================================================================
@@ -94,6 +94,89 @@ constexpr float kDropHalf = 0.075f;     // meia-aresta do cubo (cabe no furo com
 constexpr float kDropHeight = 2.5f;     // distância acima da face da peça onde o cubo nasce
 constexpr float kDropSpeed = 6.0f;      // velocidade inicial na direção do furo
 bool gDropRequested = false;            // ligado pela tecla ESPAÇO
+
+
+// =====================================================================
+// MEDIÇÃO DO TEMPO DE FÍSICA (bloco IDÊNTICO nos dois programas)
+// =====================================================================
+// Para a comparação Jolt x Bullet ser justa, os dois programas:
+//   - usam o mesmo passo fixo (60 Hz) com acumulador e o mesmo limite de 0,1 s por frame;
+//   - cronometram CADA passo de física separadamente (só a chamada da física, sem desenho);
+//   - usam o mesmo relógio (steady_clock) e o mesmo relatório (a cada 1 s + resumo final);
+//   - contam o tempo a partir do início do laço de render (não conta o carregamento);
+//   - não usam interpolação de movimento no desenho (o desenho mostra o último passo).
+// Durante a medição: NÃO aperte ESPAÇO (cria corpos novos) e deixe a janela em foco.
+constexpr float kPhysicsStep = 1.0f / 60.0f;
+constexpr float kMaxFrameTime = 0.1f;
+constexpr float kWarmupSeconds = 1.0f;      // o resumo mostra também os números SEM este tempo inicial
+constexpr float kAutoCloseSeconds = 10.0f;   // > 0: fecha sozinho após esse tempo e mostra o resumo (0 = só ESC)
+
+struct PhysicsTimer
+{
+	using Clock = std::chrono::steady_clock;
+
+	std::vector<double> allSteps;        // todos os passos (ms)
+	std::vector<double> afterWarmup;     // passos depois do aquecimento (ms)
+
+	// acumuladores do relatório de 1 segundo
+	double secSum = 0.0, secWorst = 0.0;
+	int secSteps = 0, secFrames = 0;
+	float lastReport = 0.0f;
+
+	// chame com a duração (ms) de CADA passo de física; 'now' = segundos desde o início do laço
+	void AddStep(double ms, float now)
+	{
+		secSum += ms;
+		secWorst = std::max(secWorst, ms);
+		++secSteps;
+		allSteps.push_back(ms);
+		if (now >= kWarmupSeconds)
+			afterWarmup.push_back(ms);
+	}
+
+	// chame uma vez por frame, depois dos passos de física
+	void EndFrame(float now)
+	{
+		++secFrames;
+		if (now - lastReport >= 1.0f)
+		{
+			std::cout << "Fisica: " << (secSteps ? secSum / secSteps : 0.0) << " ms/passo (media)"
+				<< " | pior passo " << secWorst << " ms"
+				<< " | " << secSteps << " passos em " << secFrames << " frames"
+				<< " | " << secSum / secFrames << " ms/frame" << std::endl;
+
+			secSum = 0.0;
+			secWorst = 0.0;
+			secSteps = 0;
+			secFrames = 0;
+			lastReport = now;
+		}
+	}
+
+	static void PrintLine(const char* title, std::vector<double> v)
+	{
+		if (v.empty())
+			return;
+		std::sort(v.begin(), v.end());
+		double sum = 0.0;
+		for (double x : v)
+			sum += x;
+		auto pct = [&](double p) { return v[(size_t)(p * (double)(v.size() - 1))]; };
+
+		std::cout << "  " << title << ": " << v.size() << " passos | media " << sum / v.size()
+			<< " ms | mediana " << pct(0.5) << " | p95 " << pct(0.95)
+			<< " | p99 " << pct(0.99) << " | pior " << v.back() << " ms" << std::endl;
+	}
+
+	void PrintSummary(const char* engine) const
+	{
+		std::cout << "\n=== RESUMO DA FISICA: " << engine << " (passo fixo de "
+			<< kPhysicsStep * 1000.0f << " ms) ===" << std::endl;
+		PrintLine("Tudo            ", allSteps);
+		if (kWarmupSeconds > 0.0f)
+			PrintLine("Apos aquecimento", afterWarmup);
+	}
+};
 
 
 // Categorias dos objetos físicos
@@ -1038,16 +1121,13 @@ int main()
 		ourShader.setInt("texture2", 1);
 
 
-		// passo fixo de física (60 Hz) com acumulador
+		// passo fixo de física (60 Hz) com acumulador + medição (ver PhysicsTimer)
 		float physicsAccumulator = 0.0f;
-		const float physicsStep = 1.0f / 60.0f;
+		PhysicsTimer physicsTimer;
 
-		// medição (mesmas métricas do teste Bullet)
-		double physicsMsTotal = 0.0;
-		double physicsMsWorstFrame = 0.0;
-		int physicsFrames = 0;
-		int physicsSteps = 0;
-		float lastReport = 0.0f;
+		// o tempo da medição começa AQUI (o carregamento e a criação das formas não contam)
+		lastFrame = static_cast<float>(glfwGetTime());
+		const float loopStart = lastFrame;
 
 		// mostra a legenda do modo inicial
 		OnViewModeChanged(window);
@@ -1097,49 +1177,33 @@ int main()
 			}
 
 
-			// Atualiza a simulação física em passo fixo.
-			physicsAccumulator += std::min(deltaTime, 0.1f);
+			const float simTime = currentFrame - loopStart;   // segundos desde o início do laço
 
-			auto p0 = std::chrono::high_resolution_clock::now();
-			int stepsThisFrame = 0;
-			while (physicsAccumulator >= physicsStep)
+			// Atualiza a simulação física em passo fixo (mesmo esquema do teste Bullet).
+			physicsAccumulator += std::min(deltaTime, kMaxFrameTime);
+			while (physicsAccumulator >= kPhysicsStep)
 			{
+				const auto p0 = PhysicsTimer::Clock::now();
 				physicsSystem.Update(
-					physicsStep,
+					kPhysicsStep,
 					1,
 					&tempAllocator,
 					&jobSystem
 				);
-				physicsAccumulator -= physicsStep;
-				++stepsThisFrame;
+				const auto p1 = PhysicsTimer::Clock::now();
+
+				physicsTimer.AddStep(std::chrono::duration<double, std::milli>(p1 - p0).count(), simTime);
+				physicsAccumulator -= kPhysicsStep;
 			}
-			auto p1 = std::chrono::high_resolution_clock::now();
-
-			const double frameMs = std::chrono::duration<double, std::milli>(p1 - p0).count();
-			physicsMsTotal += frameMs;
-			physicsMsWorstFrame = std::max(physicsMsWorstFrame, frameMs);
-			physicsSteps += stepsThisFrame;
-			++physicsFrames;
-
-			if (currentFrame - lastReport >= 1.0f)
-			{
-				std::cout << "Fisica: media " << physicsMsTotal / physicsFrames << " ms/frame"
-					<< " | pior frame " << physicsMsWorstFrame << " ms"
-					<< " | " << physicsSteps << " passos";
-				if (physicsSteps > 0)
-					std::cout << " (" << physicsMsTotal / physicsSteps << " ms/passo)";
-				std::cout << " | " << physicsFrames << " frames" << std::endl;
-
-				physicsMsTotal = 0.0;
-				physicsMsWorstFrame = 0.0;
-				physicsFrames = 0;
-				physicsSteps = 0;
-				lastReport = currentFrame;
-			}
+			physicsTimer.EndFrame(simTime);
 
 
 			// input
 			processInput(window);
+
+			// fecha sozinho depois de kAutoCloseSeconds (para medições repetíveis)
+			if (kAutoCloseSeconds > 0.0f && simTime >= kAutoCloseSeconds)
+				glfwSetWindowShouldClose(window, true);
 
 			// o que desenhar neste frame
 			const bool drawMesh = !gCollisionView || gOverlay;
@@ -1323,6 +1387,8 @@ int main()
 			glfwSwapBuffers(window);
 			glfwPollEvents();
 		}
+
+		physicsTimer.PrintSummary("Jolt");
 
 		// optional: de-allocate all resources once they've outlived their purpose:
 		glDeleteVertexArrays(1, &VAO);
